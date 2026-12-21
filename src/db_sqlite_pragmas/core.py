@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
+
+_PRAGMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PRAGMA_VALUE = re.compile(r"^(?:-?\d+|[A-Za-z_][A-Za-z0-9_]*)$")
+_BLOCKED_PRAGMAS = frozenset({"writable_schema", "trusted_schema"})
 
 DEFAULT_PROFILE = {
     "journal_mode": "WAL",
@@ -23,26 +28,36 @@ def _int_value(raw):
         return raw
 
 
+def _validate_pragma(name, value):
+    name_str = str(name)
+    if not _PRAGMA_NAME.fullmatch(name_str) or name_str.lower() in _BLOCKED_PRAGMAS:
+        raise ValueError(f"invalid or disallowed pragma name: {name}")
+    sql_value = ("ON" if value else "OFF") if isinstance(value, bool) else str(value).strip()
+    if not _PRAGMA_VALUE.fullmatch(sql_value):
+        raise ValueError(f"invalid pragma value for {name_str}: {value}")
+    return name_str, sql_value
+
+
 def apply_pragmas(conn, profile=None):
     profile = {**DEFAULT_PROFILE, **(profile or {})}
     applied = {}
     for name, value in profile.items():
-        sql_value = value if isinstance(value, str) else str(value)
-        # journal_mode returns a row; others are fire-and-forget sets
-        if name == "journal_mode":
+        safe_name, sql_value = _validate_pragma(name, value)
+        if safe_name == "journal_mode":
             row = conn.execute(f"PRAGMA journal_mode={sql_value}").fetchone()
-            applied[name] = row[0] if row else sql_value
+            applied[safe_name] = row[0] if row else sql_value
         else:
-            conn.execute(f"PRAGMA {name}={sql_value}")
-            row = conn.execute(f"PRAGMA {name}").fetchone()
-            applied[name] = _int_value(row[0]) if row else sql_value
+            conn.execute(f"PRAGMA {safe_name}={sql_value}")
+            row = conn.execute(f"PRAGMA {safe_name}").fetchone()
+            applied[safe_name] = _int_value(row[0]) if row else sql_value
     conn.commit()
     return applied
 
 
 def health_report(conn):
     def pragma(name):
-        row = conn.execute(f"PRAGMA {name}").fetchone()
+        safe_name, _ = _validate_pragma(name, 0)
+        row = conn.execute(f"PRAGMA {safe_name}").fetchone()
         return row[0] if row else None
 
     integrity = conn.execute("PRAGMA integrity_check").fetchone()
